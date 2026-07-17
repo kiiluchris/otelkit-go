@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"reflect"
 	"sync"
 	"time"
 
@@ -46,15 +48,25 @@ const (
 	defaultMetricURLPath = "/v1/metrics"
 )
 
-// Config controls OpenTelemetry setup.
+// OTLPConfig controls the OTLP exporters used for traces and metrics.
 //
 // Endpoint should be the OTLP collector host:port. Protocol defaults to gRPC;
-// use OTLPProtocolHTTPProtobuf for OTLP/HTTP. For example:
+// use OTLPProtocolHTTPProtobuf for OTLP/HTTP. OTLP/HTTP sends traces to
+// /v1/traces and metrics to /v1/metrics. Set Insecure=true when using an
+// unencrypted connection to the collector.
+type OTLPConfig struct {
+	Protocol      OTLPProtocol
+	Endpoint      string
+	Headers       map[string]string
+	Insecure      bool
+	ExportTimeout time.Duration
+}
+
+// Config controls OpenTelemetry setup.
 //
-//	otel-collector:4317
+// Configure OTLP using the nested OTLP field. For example:
 //
-// OTLP/HTTP sends traces to /v1/traces and metrics to /v1/metrics. Set
-// Insecure=true when using an unencrypted connection to the collector.
+//	OTLP: OTLPConfig{Endpoint: "otel-collector:4317"}
 type Config struct {
 	Enabled bool
 
@@ -63,49 +75,109 @@ type Config struct {
 	ServiceVersion    string
 	ServiceInstanceID string
 
-	Environment string
-	Region      string
+	DeploymentEnvironment string
 
-	Endpoint string
-	Protocol OTLPProtocol
-	Headers  map[string]string
-	Insecure bool
+	OTLP OTLPConfig
 
-	TraceSampleRatio float64
-	MetricInterval   time.Duration
-	ExportTimeout    time.Duration
-	SetupTimeout     time.Duration
-	ShutdownTimeout  time.Duration
+	// TraceSampleRatio is the default trace sampling ratio. Zero defaults to
+	// 1.0; configured nonzero values must be greater than zero and at most one.
+	// WithSampler overrides this value. Use WithSampler(sdktrace.NeverSample())
+	// to explicitly disable sampling.
+	TraceSampleRatio     float64
+	MetricExportInterval time.Duration
+	SetupTimeout         time.Duration
+	ShutdownTimeout      time.Duration
 
-	RuntimeMetrics bool
+	RuntimeMetricsEnabled bool
+}
+
+// SetupOption configures Setup. Implementations are provided by this package
+// through constructors.
+type SetupOption interface {
+	apply(*setupOptions) error
+}
+
+type setupOptions struct {
+	resourceAttributes []attribute.KeyValue
+	propagator         propagation.TextMapPropagator
+	sampler            sdktrace.Sampler
+}
+
+type setupOptionFunc func(*setupOptions) error
+
+func (f setupOptionFunc) apply(options *setupOptions) error {
+	return f(options)
+}
+
+// WithResourceAttributes adds resource attributes. Config-managed semantic
+// attributes take precedence over attributes supplied by this option.
+func WithResourceAttributes(attrs ...attribute.KeyValue) SetupOption {
+	return setupOptionFunc(func(options *setupOptions) error {
+		options.resourceAttributes = append(options.resourceAttributes, attrs...)
+		return nil
+	})
+}
+
+// WithTextMapPropagator replaces the default W3C TraceContext and Baggage propagator.
+func WithTextMapPropagator(propagator propagation.TextMapPropagator) SetupOption {
+	return setupOptionFunc(func(options *setupOptions) error {
+		if isNil(propagator) {
+			return errors.New("text map propagator must not be nil")
+		}
+		options.propagator = propagator
+		return nil
+	})
+}
+
+// WithSampler replaces the default parent-based trace-ratio sampler. Use
+// WithSampler(sdktrace.NeverSample()) to explicitly disable sampling.
+func WithSampler(sampler sdktrace.Sampler) SetupOption {
+	return setupOptionFunc(func(options *setupOptions) error {
+		if isNil(sampler) {
+			return errors.New("sampler must not be nil")
+		}
+		options.sampler = sampler
+		return nil
+	})
 }
 
 // Setup initializes OpenTelemetry providers and returns a shutdown function.
 //
 // Call the returned shutdown function during graceful shutdown.
-func Setup(ctx context.Context, cfg Config) (func() error, error) {
+func Setup(ctx context.Context, cfg Config, opts ...SetupOption) (func() error, error) {
 	if !cfg.Enabled {
 		return func() error { return nil }, nil
+	}
+
+	options, err := applySetupOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	if options.sampler == nil {
+		if err := validateTraceSampleRatio(cfg.TraceSampleRatio); err != nil {
+			return nil, err
+		}
 	}
 
 	if cfg.ServiceName == "" {
 		return nil, fmt.Errorf("service name is required when observability is enabled")
 	}
 
-	if cfg.Endpoint == "" {
+	if cfg.OTLP.Endpoint == "" {
 		return nil, fmt.Errorf("endpoint is required when observability is enabled")
 	}
 
-	protocol, err := normalizeOTLPProtocol(cfg.Protocol)
+	protocol, err := normalizeOTLPProtocol(cfg.OTLP.Protocol)
 	if err != nil {
 		return nil, err
 	}
-	cfg.Protocol = protocol
+	cfg.OTLP.Protocol = protocol
 
 	setupCtx, cancel := context.WithTimeout(ctx, defaultDuration(cfg.SetupTimeout, defaultSetupTimeout))
 	defer cancel()
 
-	res, err := resource.New(setupCtx, resource.WithAttributes(resourceAttrs(cfg)...))
+	// Config-managed attributes are appended last so they win on duplicate keys.
+	res, err := resource.New(setupCtx, resource.WithAttributes(append(options.resourceAttributes, resourceAttrs(cfg)...)...))
 	if err != nil {
 		return nil, fmt.Errorf("build resource: %w", err)
 	}
@@ -128,7 +200,7 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
-		sdktrace.WithSampler(newSampler(cfg.TraceSampleRatio)),
+		sdktrace.WithSampler(defaultSampler(options.sampler, cfg.TraceSampleRatio)),
 		sdktrace.WithBatcher(traceExporter),
 	)
 
@@ -137,12 +209,12 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 		sdkmetric.WithReader(
 			sdkmetric.NewPeriodicReader(
 				metricExporter,
-				sdkmetric.WithInterval(defaultDuration(cfg.MetricInterval, defaultMetricInterval)),
+				sdkmetric.WithInterval(defaultDuration(cfg.MetricExportInterval, defaultMetricInterval)),
 			),
 		),
 	)
 
-	if cfg.RuntimeMetrics {
+	if cfg.RuntimeMetricsEnabled {
 		if err := runtime.Start(runtime.WithMeterProvider(mp)); err != nil {
 			startupErr := fmt.Errorf("start runtime metrics: %w", err)
 			return nil, errors.Join(startupErr, shutdownFunc(tp, mp, cfg.ShutdownTimeout)())
@@ -151,14 +223,57 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
+	otel.SetTextMapPropagator(defaultPropagator(options.propagator))
 
 	return shutdownFunc(tp, mp, cfg.ShutdownTimeout), nil
+}
+
+func applySetupOptions(opts []SetupOption) (setupOptions, error) {
+	var options setupOptions
+	for _, opt := range opts {
+		if isNil(opt) {
+			return setupOptions{}, errors.New("setup option must not be nil")
+		}
+		if err := opt.apply(&options); err != nil {
+			return setupOptions{}, err
+		}
+	}
+	return options, nil
+}
+
+func isNil(value any) bool {
+	if value == nil {
+		return true
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func defaultPropagator(propagator propagation.TextMapPropagator) propagation.TextMapPropagator {
+	if propagator != nil {
+		return propagator
+	}
+	return propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
+}
+
+func defaultSampler(sampler sdktrace.Sampler, ratio float64) sdktrace.Sampler {
+	if sampler != nil {
+		return sampler
+	}
+	return newSampler(ratio)
+}
+
+func validateTraceSampleRatio(ratio float64) error {
+	if math.IsNaN(ratio) || ratio < 0 || ratio > 1 {
+		return fmt.Errorf("trace sample ratio must be zero (defaults to 1.0) or greater than zero and at most one")
+	}
+
+	return nil
 }
 
 func normalizeOTLPProtocol(protocol OTLPProtocol) (OTLPProtocol, error) {
@@ -173,24 +288,24 @@ func normalizeOTLPProtocol(protocol OTLPProtocol) (OTLPProtocol, error) {
 }
 
 func newTraceExporter(ctx context.Context, cfg Config) (sdktrace.SpanExporter, error) {
-	switch cfg.Protocol {
+	switch cfg.OTLP.Protocol {
 	case OTLPProtocolGRPC:
 		return otlptracegrpc.New(ctx, traceGRPCExporterOptions(cfg)...)
 	case OTLPProtocolHTTPProtobuf:
 		return otlptracehttp.New(ctx, traceExporterOptions(cfg)...)
 	default:
-		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.Protocol)
+		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.OTLP.Protocol)
 	}
 }
 
 func newMetricExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error) {
-	switch cfg.Protocol {
+	switch cfg.OTLP.Protocol {
 	case OTLPProtocolGRPC:
 		return otlpmetricgrpc.New(ctx, metricGRPCExporterOptions(cfg)...)
 	case OTLPProtocolHTTPProtobuf:
 		return otlpmetrichttp.New(ctx, metricExporterOptions(cfg)...)
 	default:
-		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.Protocol)
+		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.OTLP.Protocol)
 	}
 }
 
@@ -244,11 +359,8 @@ func resourceAttrs(cfg Config) []attribute.KeyValue {
 	if cfg.ServiceInstanceID != "" {
 		attrs = append(attrs, attribute.String("service.instance.id", cfg.ServiceInstanceID))
 	}
-	if cfg.Environment != "" {
-		attrs = append(attrs, attribute.String("deployment.environment.name", cfg.Environment))
-	}
-	if cfg.Region != "" {
-		attrs = append(attrs, attribute.String("region", cfg.Region))
+	if cfg.DeploymentEnvironment != "" {
+		attrs = append(attrs, attribute.String("deployment.environment.name", cfg.DeploymentEnvironment))
 	}
 
 	return attrs
@@ -256,14 +368,14 @@ func resourceAttrs(cfg Config) []attribute.KeyValue {
 
 func traceExporterOptions(cfg Config) []otlptracehttp.Option {
 	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(cfg.Endpoint),
+		otlptracehttp.WithEndpoint(cfg.OTLP.Endpoint),
 		otlptracehttp.WithURLPath(defaultTraceURLPath),
-		otlptracehttp.WithHeaders(cfg.Headers),
-		otlptracehttp.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlptracehttp.WithHeaders(cfg.OTLP.Headers),
+		otlptracehttp.WithTimeout(defaultDuration(cfg.OTLP.ExportTimeout, defaultExportTimeout)),
 		otlptracehttp.WithCompression(otlptracehttp.GzipCompression),
 	}
 
-	if cfg.Insecure {
+	if cfg.OTLP.Insecure {
 		opts = append(opts, otlptracehttp.WithInsecure())
 	}
 
@@ -272,13 +384,13 @@ func traceExporterOptions(cfg Config) []otlptracehttp.Option {
 
 func traceGRPCExporterOptions(cfg Config) []otlptracegrpc.Option {
 	opts := []otlptracegrpc.Option{
-		otlptracegrpc.WithEndpoint(cfg.Endpoint),
-		otlptracegrpc.WithHeaders(cfg.Headers),
-		otlptracegrpc.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlptracegrpc.WithEndpoint(cfg.OTLP.Endpoint),
+		otlptracegrpc.WithHeaders(cfg.OTLP.Headers),
+		otlptracegrpc.WithTimeout(defaultDuration(cfg.OTLP.ExportTimeout, defaultExportTimeout)),
 		otlptracegrpc.WithCompressor("gzip"),
 	}
 
-	if cfg.Insecure {
+	if cfg.OTLP.Insecure {
 		opts = append(opts, otlptracegrpc.WithInsecure())
 	}
 
@@ -287,14 +399,14 @@ func traceGRPCExporterOptions(cfg Config) []otlptracegrpc.Option {
 
 func metricExporterOptions(cfg Config) []otlpmetrichttp.Option {
 	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
+		otlpmetrichttp.WithEndpoint(cfg.OTLP.Endpoint),
 		otlpmetrichttp.WithURLPath(defaultMetricURLPath),
-		otlpmetrichttp.WithHeaders(cfg.Headers),
-		otlpmetrichttp.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlpmetrichttp.WithHeaders(cfg.OTLP.Headers),
+		otlpmetrichttp.WithTimeout(defaultDuration(cfg.OTLP.ExportTimeout, defaultExportTimeout)),
 		otlpmetrichttp.WithCompression(otlpmetrichttp.GzipCompression),
 	}
 
-	if cfg.Insecure {
+	if cfg.OTLP.Insecure {
 		opts = append(opts, otlpmetrichttp.WithInsecure())
 	}
 
@@ -303,13 +415,13 @@ func metricExporterOptions(cfg Config) []otlpmetrichttp.Option {
 
 func metricGRPCExporterOptions(cfg Config) []otlpmetricgrpc.Option {
 	opts := []otlpmetricgrpc.Option{
-		otlpmetricgrpc.WithEndpoint(cfg.Endpoint),
-		otlpmetricgrpc.WithHeaders(cfg.Headers),
-		otlpmetricgrpc.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlpmetricgrpc.WithEndpoint(cfg.OTLP.Endpoint),
+		otlpmetricgrpc.WithHeaders(cfg.OTLP.Headers),
+		otlpmetricgrpc.WithTimeout(defaultDuration(cfg.OTLP.ExportTimeout, defaultExportTimeout)),
 		otlpmetricgrpc.WithCompressor("gzip"),
 	}
 
-	if cfg.Insecure {
+	if cfg.OTLP.Insecure {
 		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
 

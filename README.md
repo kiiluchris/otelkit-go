@@ -26,16 +26,18 @@ Applications should load configuration using their own config system and map the
 
 ```go
 shutdown, err := otelkit.Setup(ctx, otelkit.Config{
-    Enabled:          true,
-    ServiceName:      "orders-api",
-    ServiceNamespace: "backend",
-    ServiceVersion:   "1.0.0",
-    Environment:      "production",
-    Endpoint:         "otel-collector:4317",
-    Protocol:         otelkit.OTLPProtocolGRPC,
-    Insecure:         true,
-    TraceSampleRatio: 1.0,
-    RuntimeMetrics:   true,
+    Enabled:               true,
+    ServiceName:           "orders-api",
+    ServiceNamespace:      "backend",
+    ServiceVersion:        "1.0.0",
+    DeploymentEnvironment: "production",
+    OTLP: otelkit.OTLPConfig{
+        Endpoint: "otel-collector:4317",
+        Protocol: otelkit.OTLPProtocolGRPC,
+        Insecure: true,
+    },
+    TraceSampleRatio:      1.0,
+    RuntimeMetricsEnabled: true,
 })
 if err != nil {
     return err
@@ -43,11 +45,33 @@ if err != nil {
 defer shutdown()
 ```
 
-`Endpoint` is always the collector host and port. `Protocol` defaults to
-`otelkit.OTLPProtocolGRPC` (`"grpc"`), which conventionally uses port `4317`.
-To use OTLP/HTTP protobuf, select `otelkit.OTLPProtocolHTTPProtobuf`
-(`"http/protobuf"`) and typically use port `4318`; traces are sent to
+`OTLP.Endpoint` is always the collector host and port. `OTLP.Protocol` defaults
+to `otelkit.OTLPProtocolGRPC` (`"grpc"`), which conventionally uses port
+`4317`. To use OTLP/HTTP protobuf, select
+`otelkit.OTLPProtocolHTTPProtobuf` (`"http/protobuf"`) and typically use port
+`4318`; traces are sent to
 `/v1/traces` and metrics are sent to `/v1/metrics`.
+
+## Setup options
+
+`Setup` accepts optional resource attributes, a text-map propagator, and a
+sampler:
+
+```go
+shutdown, err := otelkit.Setup(ctx, cfg,
+    otelkit.WithResourceAttributes(attribute.String("cloud.region", "us-east-1")),
+    otelkit.WithTextMapPropagator(propagation.Baggage{}),
+    otelkit.WithSampler(sdktrace.AlwaysSample()),
+)
+```
+
+By default, propagation uses W3C TraceContext plus Baggage, and sampling uses a
+parent-based sampler with `Config.TraceSampleRatio`; zero defaults to `1.0` and
+configured nonzero values must be greater than zero and at most one. Custom
+propagator and sampler options replace those defaults, so
+`WithSampler(sdktrace.NeverSample())` explicitly disables sampling. Additional
+resource attributes are merged, but configured service identity and
+deployment-environment attributes take precedence when keys collide.
 
 ## HTTP server instrumentation
 

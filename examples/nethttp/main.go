@@ -12,17 +12,19 @@ import (
 
 func main() {
 	shutdown, err := otelkit.Setup(context.Background(), otelkit.Config{
-		Enabled:          true,
-		ServiceName:      "example-api",
-		ServiceNamespace: "examples",
-		ServiceVersion:   "0.1.0",
-		Environment:      "development",
-		Endpoint:         "localhost:4317",
-		Protocol:         otelkit.OTLPProtocolGRPC,
-		Insecure:         true,
-		TraceSampleRatio: 1.0,
-		RuntimeMetrics:   true,
-		MetricInterval:   30 * time.Second,
+		Enabled:               true,
+		ServiceName:           "example-api",
+		ServiceNamespace:      "examples",
+		ServiceVersion:        "0.1.0",
+		DeploymentEnvironment: "development",
+		OTLP: otelkit.OTLPConfig{
+			Endpoint: "localhost:4317",
+			Protocol: otelkit.OTLPProtocolGRPC,
+			Insecure: true,
+		},
+		TraceSampleRatio:      1.0,
+		RuntimeMetricsEnabled: true,
+		MetricExportInterval:  30 * time.Second,
 	})
 	if err != nil {
 		log.Fatal(err)
