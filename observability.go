@@ -14,7 +14,9 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	otlpmetricgrpc "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	otlpmetrichttp "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	otlptracegrpc "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
@@ -22,6 +24,16 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+)
+
+// OTLPProtocol identifies the OTLP transport protocol used for traces and metrics.
+type OTLPProtocol string
+
+const (
+	// OTLPProtocolGRPC sends telemetry using OTLP/gRPC.
+	OTLPProtocolGRPC OTLPProtocol = "grpc"
+	// OTLPProtocolHTTPProtobuf sends telemetry using OTLP/HTTP with protobuf encoding.
+	OTLPProtocolHTTPProtobuf OTLPProtocol = "http/protobuf"
 )
 
 const (
@@ -36,12 +48,13 @@ const (
 
 // Config controls OpenTelemetry setup.
 //
-// Endpoint should usually be the OTLP/HTTP collector host:port, for example:
+// Endpoint should be the OTLP collector host:port. Protocol defaults to gRPC;
+// use OTLPProtocolHTTPProtobuf for OTLP/HTTP. For example:
 //
-//	otel-collector:4318
+//	otel-collector:4317
 //
-// The package sends traces to /v1/traces and metrics to /v1/metrics.
-// Set Insecure=true when using plain HTTP to the collector.
+// OTLP/HTTP sends traces to /v1/traces and metrics to /v1/metrics. Set
+// Insecure=true when using an unencrypted connection to the collector.
 type Config struct {
 	Enabled bool
 
@@ -54,6 +67,7 @@ type Config struct {
 	Region      string
 
 	Endpoint string
+	Protocol OTLPProtocol
 	Headers  map[string]string
 	Insecure bool
 
@@ -82,6 +96,12 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 		return nil, fmt.Errorf("endpoint is required when observability is enabled")
 	}
 
+	protocol, err := normalizeOTLPProtocol(cfg.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Protocol = protocol
+
 	setupCtx, cancel := context.WithTimeout(ctx, defaultDuration(cfg.SetupTimeout, defaultSetupTimeout))
 	defer cancel()
 
@@ -90,14 +110,20 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 		return nil, fmt.Errorf("build resource: %w", err)
 	}
 
-	traceExporter, err := otlptracehttp.New(setupCtx, traceExporterOptions(cfg)...)
+	traceExporter, err := newTraceExporter(setupCtx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
 
-	metricExporter, err := otlpmetrichttp.New(setupCtx, metricExporterOptions(cfg)...)
+	metricExporter, err := newMetricExporter(setupCtx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("create metric exporter: %w", err)
+		creationErr := fmt.Errorf("create metric exporter: %w", err)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), defaultDuration(cfg.ShutdownTimeout, defaultShutdownTimeout))
+		defer cleanupCancel()
+		if cleanupErr := traceExporter.Shutdown(cleanupCtx); cleanupErr != nil {
+			return nil, errors.Join(creationErr, fmt.Errorf("shutdown trace exporter after metric exporter creation failed: %w", cleanupErr))
+		}
+		return nil, creationErr
 	}
 
 	tp := sdktrace.NewTracerProvider(
@@ -116,6 +142,13 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 		),
 	)
 
+	if cfg.RuntimeMetrics {
+		if err := runtime.Start(runtime.WithMeterProvider(mp)); err != nil {
+			startupErr := fmt.Errorf("start runtime metrics: %w", err)
+			return nil, errors.Join(startupErr, shutdownFunc(tp, mp, cfg.ShutdownTimeout)())
+		}
+	}
+
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
 	otel.SetTextMapPropagator(
@@ -125,13 +158,40 @@ func Setup(ctx context.Context, cfg Config) (func() error, error) {
 		),
 	)
 
-	if cfg.RuntimeMetrics {
-		if err := runtime.Start(runtime.WithMeterProvider(mp)); err != nil {
-			return nil, fmt.Errorf("start runtime metrics: %w", err)
-		}
-	}
-
 	return shutdownFunc(tp, mp, cfg.ShutdownTimeout), nil
+}
+
+func normalizeOTLPProtocol(protocol OTLPProtocol) (OTLPProtocol, error) {
+	switch protocol {
+	case "", OTLPProtocolGRPC:
+		return OTLPProtocolGRPC, nil
+	case OTLPProtocolHTTPProtobuf:
+		return OTLPProtocolHTTPProtobuf, nil
+	default:
+		return "", fmt.Errorf("unsupported OTLP protocol %q; supported protocols are %q and %q", protocol, OTLPProtocolGRPC, OTLPProtocolHTTPProtobuf)
+	}
+}
+
+func newTraceExporter(ctx context.Context, cfg Config) (sdktrace.SpanExporter, error) {
+	switch cfg.Protocol {
+	case OTLPProtocolGRPC:
+		return otlptracegrpc.New(ctx, traceGRPCExporterOptions(cfg)...)
+	case OTLPProtocolHTTPProtobuf:
+		return otlptracehttp.New(ctx, traceExporterOptions(cfg)...)
+	default:
+		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.Protocol)
+	}
+}
+
+func newMetricExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error) {
+	switch cfg.Protocol {
+	case OTLPProtocolGRPC:
+		return otlpmetricgrpc.New(ctx, metricGRPCExporterOptions(cfg)...)
+	case OTLPProtocolHTTPProtobuf:
+		return otlpmetrichttp.New(ctx, metricExporterOptions(cfg)...)
+	default:
+		return nil, fmt.Errorf("unsupported OTLP protocol %q", cfg.Protocol)
+	}
 }
 
 func shutdownFunc(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider, timeout time.Duration) func() error {
@@ -210,6 +270,21 @@ func traceExporterOptions(cfg Config) []otlptracehttp.Option {
 	return opts
 }
 
+func traceGRPCExporterOptions(cfg Config) []otlptracegrpc.Option {
+	opts := []otlptracegrpc.Option{
+		otlptracegrpc.WithEndpoint(cfg.Endpoint),
+		otlptracegrpc.WithHeaders(cfg.Headers),
+		otlptracegrpc.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlptracegrpc.WithCompressor("gzip"),
+	}
+
+	if cfg.Insecure {
+		opts = append(opts, otlptracegrpc.WithInsecure())
+	}
+
+	return opts
+}
+
 func metricExporterOptions(cfg Config) []otlpmetrichttp.Option {
 	opts := []otlpmetrichttp.Option{
 		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
@@ -221,6 +296,21 @@ func metricExporterOptions(cfg Config) []otlpmetrichttp.Option {
 
 	if cfg.Insecure {
 		opts = append(opts, otlpmetrichttp.WithInsecure())
+	}
+
+	return opts
+}
+
+func metricGRPCExporterOptions(cfg Config) []otlpmetricgrpc.Option {
+	opts := []otlpmetricgrpc.Option{
+		otlpmetricgrpc.WithEndpoint(cfg.Endpoint),
+		otlpmetricgrpc.WithHeaders(cfg.Headers),
+		otlpmetricgrpc.WithTimeout(defaultDuration(cfg.ExportTimeout, defaultExportTimeout)),
+		otlpmetricgrpc.WithCompressor("gzip"),
+	}
+
+	if cfg.Insecure {
+		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
 
 	return opts

@@ -31,7 +31,8 @@ shutdown, err := otelkit.Setup(ctx, otelkit.Config{
     ServiceNamespace: "backend",
     ServiceVersion:   "1.0.0",
     Environment:      "production",
-    Endpoint:         "otel-collector:4318",
+    Endpoint:         "otel-collector:4317",
+    Protocol:         otelkit.OTLPProtocolGRPC,
     Insecure:         true,
     TraceSampleRatio: 1.0,
     RuntimeMetrics:   true,
@@ -42,7 +43,11 @@ if err != nil {
 defer shutdown()
 ```
 
-`Endpoint` is the OTLP/HTTP collector host and port. Traces are sent to `/v1/traces` and metrics are sent to `/v1/metrics`.
+`Endpoint` is always the collector host and port. `Protocol` defaults to
+`otelkit.OTLPProtocolGRPC` (`"grpc"`), which conventionally uses port `4317`.
+To use OTLP/HTTP protobuf, select `otelkit.OTLPProtocolHTTPProtobuf`
+(`"http/protobuf"`) and typically use port `4318`; traces are sent to
+`/v1/traces` and metrics are sent to `/v1/metrics`.
 
 ## HTTP server instrumentation
 
@@ -93,4 +98,3 @@ otelkit.RetryAttempt(2)
 ```
 
 Domain-specific attributes should live in application code or a private internal wrapper.
-

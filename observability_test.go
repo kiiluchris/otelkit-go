@@ -44,6 +44,45 @@ func TestSetupRequiresEndpointWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestNormalizeOTLPProtocol(t *testing.T) {
+	tests := []struct {
+		name     string
+		protocol OTLPProtocol
+		want     OTLPProtocol
+	}{
+		{name: "default", want: OTLPProtocolGRPC},
+		{name: "grpc", protocol: OTLPProtocolGRPC, want: OTLPProtocolGRPC},
+		{name: "http protobuf", protocol: OTLPProtocolHTTPProtobuf, want: OTLPProtocolHTTPProtobuf},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := normalizeOTLPProtocol(tt.protocol)
+			if err != nil {
+				t.Fatalf("normalizeOTLPProtocol returned error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("normalizeOTLPProtocol() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSetupRejectsInvalidOTLPProtocol(t *testing.T) {
+	_, err := Setup(context.Background(), Config{
+		Enabled:     true,
+		ServiceName: "test-service",
+		Endpoint:    "localhost:4317",
+		Protocol:    "invalid",
+	})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "unsupported OTLP protocol") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestDefaultDuration(t *testing.T) {
 	fallback := 10 * time.Second
 	if got := defaultDuration(0, fallback); got != fallback {
